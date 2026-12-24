@@ -296,8 +296,6 @@ static int init(struct ra_hwdec *hw)
         drm_prime_init_handle_ref_count(p, &p->handle_refs);
     }
 
-    disable_video_plane(hw);
-
     p->hwctx = (struct mp_hwdec_ctx) {
         .driver_name = hw->driver->name,
         .hw_imgfmt = IMGFMT_DRMPRIME,
