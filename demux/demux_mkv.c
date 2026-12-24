@@ -195,6 +195,10 @@ typedef struct mkv_demuxer {
 
     int64_t segment_start, segment_end;
 
+    // The file is shorter than its segment says, and the last timestamp it holds.
+    bool truncated;
+    int64_t data_end;
+
     double duration;
 
     mkv_track_t **tracks;
@@ -2534,6 +2538,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
 
     mkv_d->segment_start = stream_tell(s);
     mkv_d->segment_end = end_pos;
+    mkv_d->truncated = stream_get_size(s) >= 0 && end_pos > stream_get_size(s);
 
     struct MPOpts *mp_opts = mp_get_config_group(mkv_d, demuxer->global, &mp_opt_root);
     mkv_d->edition_id = mp_opts->edition_id;
@@ -3608,6 +3613,40 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
     return index;
 }
 
+// A truncated file has lost its index: a seek past its data would read all of it
+// before it ends. The last timestamp, read once from its tail, tells that apart.
+static bool past_data(demuxer_t *demuxer, int64_t timecode)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    stream_t *s = demuxer->stream;
+
+    if (!mkv_d->truncated)
+        return false;
+    read_deferred_cues(demuxer);
+    if (mkv_d->index_complete)
+        return false;
+
+    if (!mkv_d->data_end) {
+        int64_t cluster_start = mkv_d->cluster_start;
+        stream_seek(s, MPMAX(stream_get_size(s) - 16 * 1024 * 1024, 0));
+        if (ebml_resync_cluster(mp_null_log, s) >= 0) {
+            mkv_d->cluster_end = 0;
+            mkv_d->index_complete = true; // the tail must not enter the index
+            struct block_info block;
+            while (read_next_block(demuxer, &block) > 0) {
+                int64_t end = block.timecode + block.duration;
+                mkv_d->data_end = MPMAX(mkv_d->data_end, end);
+                free_block(&block);
+            }
+            mkv_d->index_complete = false;
+        }
+        mkv_d->cluster_start = cluster_start;
+        mkv_d->cluster_end = 0;
+    }
+
+    return mkv_d->data_end > 0 && timecode > mkv_d->data_end;
+}
+
 static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -3643,6 +3682,13 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
 
         seek_pts = MPMAX(seek_pts, 0);
         int64_t target_timecode = seek_pts * 1e9 + 0.5;
+
+        if (past_data(demuxer, target_timecode)) {
+            // Not the very end: a server refuses that range.
+            stream_seek(demuxer->stream, stream_get_size(demuxer->stream) - 1);
+            mkv_d->cluster_end = 0;
+            return;
+        }
 
         if (create_index_until(demuxer, target_timecode) >= 0) {
             int seek_id = st_active[STREAM_VIDEO] ? v_tnum : a_tnum;
