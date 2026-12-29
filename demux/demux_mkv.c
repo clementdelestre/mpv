@@ -214,6 +214,8 @@ typedef struct mkv_demuxer {
     mkv_index_t *indexes;
     size_t num_indexes;
     bool index_complete;
+    // Reading apart from what is indexed: an entry would hide the gap between.
+    bool no_index;
 
     int edition_id;
 
@@ -1073,7 +1075,7 @@ static void add_block_position(demuxer_t *demuxer, struct mkv_track *track,
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
 
-    if (mkv_d->index_complete || !track)
+    if (mkv_d->index_complete || mkv_d->no_index || !track)
         return;
 
     mkv_d->index_has_durations = true;
@@ -2861,6 +2863,7 @@ static void mkv_seek_reset(demuxer_t *demuxer)
     mkv_d->num_packets = 0;
 
     mkv_d->skip_to_timecode = INT64_MIN;
+    mkv_d->no_index = false;
 }
 
 // Copied from libavformat/matroskadec.c (FFmpeg 310f9dd / 2013-05-30)
@@ -3497,8 +3500,9 @@ static mkv_index_t *get_highest_index_entry(struct demuxer *demuxer)
 }
 
 // A truncated file has lost its index, so walking past its data reads all of it.
-// The last timestamp of its tail tells that apart; not kept, the file may be growing.
-static bool past_data(demuxer_t *demuxer, int64_t timecode)
+// Read its last keyframe from the tail instead; not kept, the file may be growing.
+static bool find_last_keyframe(demuxer_t *demuxer, int tnum, int64_t timecode,
+                               mkv_index_t *last)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
     stream_t *s = demuxer->stream;
@@ -3506,28 +3510,42 @@ static bool past_data(demuxer_t *demuxer, int64_t timecode)
     if (!mkv_d->truncated)
         return false;
 
+    bool found = false;
     uint64_t data_end = 0;
     int64_t cluster_start = mkv_d->cluster_start;
-    stream_seek(s, MPMAX(stream_get_size(s) - 16 * 1024 * 1024, 0));
-    if (ebml_resync_cluster(mp_null_log, s) >= 0) {
+    int64_t size = stream_get_size(s);
+    mkv_d->no_index = true;
+    for (int64_t tail = 16 * 1024 * 1024; !found; tail *= 2) {
+        if (!stream_seek(s, MPMAX(size - tail, 0)))
+            break;
+        ebml_resync_cluster(mp_null_log, s);
         mkv_d->cluster_end = 0;
-        mkv_d->index_complete = true; // the tail must not enter the index
         struct block_info block;
         while (read_next_block(demuxer, &block) > 0) {
-            uint64_t end = (uint64_t)block.timecode + block.duration;
-            data_end = MPMAX(data_end, end);
+            data_end = MPMAX(data_end, (uint64_t)block.timecode + block.duration);
+            if (block.keyframe && (tnum < 0 || block.track->tnum == tnum)) {
+                *last = (mkv_index_t) {
+                    .filepos = mkv_d->cluster_start,
+                    .timecode = block.timecode / mkv_d->tc_scale,
+                };
+                found = true;
+            }
             free_block(&block);
         }
-        mkv_d->index_complete = false;
+        if (tail >= size || (data_end && (uint64_t)timecode <= data_end))
+            break;
     }
     mkv_d->cluster_start = cluster_start;
     mkv_d->cluster_end = 0;
 
-    return data_end > 0 && (uint64_t)timecode > data_end;
+    // Playback goes on from there if so, still apart from the index.
+    mkv_d->no_index = found && (uint64_t)timecode > data_end;
+    return mkv_d->no_index;
 }
 
-// 1: the target is past the data of a truncated file.
-static int create_index_until(struct demuxer *demuxer, int64_t timecode)
+// 1: the target is past the data of a truncated file, which ends after *last.
+static int create_index_until(struct demuxer *demuxer, int tnum, int64_t timecode,
+                              mkv_index_t *last)
 {
     struct mkv_demuxer *mkv_d = demuxer->priv;
     struct stream *s = demuxer->stream;
@@ -3540,7 +3558,7 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
     mkv_index_t *index = get_highest_index_entry(demuxer);
 
     if (!index || index->timecode * mkv_d->tc_scale < timecode) {
-        if (past_data(demuxer, timecode))
+        if (find_last_keyframe(demuxer, tnum, timecode, last))
             return 1;
         stream_seek(s, index ? index->filepos : mkv_d->cluster_start);
         MP_VERBOSE(demuxer, "creating index until TC %"PRId64"\n", timecode);
@@ -3683,15 +3701,15 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
         seek_pts = MPMAX(seek_pts, 0);
         int64_t target_timecode = seek_pts * 1e9 + 0.5;
 
-        int indexed = create_index_until(demuxer, target_timecode);
+        int seek_id = st_active[STREAM_VIDEO] ? v_tnum : a_tnum;
+        mkv_index_t last;
+        int indexed = create_index_until(demuxer, seek_id, target_timecode, &last);
         if (indexed > 0) {
-            // Not the very end: a server refuses that range.
-            stream_seek(demuxer->stream, stream_get_size(demuxer->stream) - 1);
-            mkv_d->cluster_end = 0;
-            return;
-        }
-        if (indexed == 0) {
-            int seek_id = st_active[STREAM_VIDEO] ? v_tnum : a_tnum;
+            // Without subtitle preroll: the index before this has a hole.
+            index = &last;
+            mkv_d->skip_to_timecode = last.timecode * mkv_d->tc_scale;
+            stream_seek(demuxer->stream, last.filepos);
+        } else if (indexed == 0) {
             index = seek_with_cues(demuxer, seek_id, target_timecode, flags);
             if (!index)
                 index = seek_with_cues(demuxer, -1, target_timecode, flags);
