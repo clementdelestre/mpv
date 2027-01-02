@@ -154,6 +154,12 @@ enum mp_osd_font_codepoints {
 #define OSD_ASS_0 OSD_ASS_ESCAPE "0"
 #define OSD_ASS_1 OSD_ASS_ESCAPE "1"
 
+#ifdef __SWITCH__
+#define MP_DEFAULT_FONT "nintendo_udsg-r_std_003"
+#else
+#define MP_DEFAULT_FONT "sans-serif"
+#endif
+
 struct osd_style_opts {
     char *font;
     float font_size;
