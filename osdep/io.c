@@ -119,7 +119,13 @@ FILE *mp_fopen(const char *filename, const char *mode)
     return fp;
 }
 
-#ifndef _WIN32
+#ifdef __SWITCH__
+// No pipes and no FD_CLOEXEC on Horizon: callers handle the failure.
+int mp_dup_cloexec(int fd) { return dup(fd); }
+int mp_make_cloexec_pipe(int pipes[2]) { pipes[0] = pipes[1] = -1; return -1; }
+int mp_make_wakeup_pipe(int pipes[2]) { return mp_make_cloexec_pipe(pipes); }
+void mp_flush_wakeup_pipe(int pipe_end) {}
+#elif !defined(_WIN32)
 int mp_dup_cloexec(int fd)
 {
     return fcntl(fd, F_DUPFD_CLOEXEC, 0);

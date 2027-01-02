@@ -328,7 +328,8 @@ endif
 
 darwin = host_machine.system() == 'darwin'
 win32 = host_machine.system() == 'cygwin' or host_machine.system() == 'windows'
-posix = not win32
+hos = host_machine.system() == 'horizon'
+posix = not (win32 or hos)
 
 features += {'darwin': darwin}
 features += {'posix': posix}
@@ -349,7 +350,7 @@ if host_machine.system() == 'cygwin'
     flags += [mswin_flags, '-mwin32']
 endif
 
-if posix
+if posix or hos
     flags += ['-D_GNU_SOURCE']
 endif
 
@@ -440,6 +441,16 @@ if features['cocoa']
                      'osdep/mac/app_bridge.m',
                      'player/clipboard/clipboard-mac.m')
     main_fn_source = files('osdep/main-fn-mac.c')
+endif
+
+if hos
+    path_source = files('osdep/path-unix.c')
+    timer_source = files('osdep/timer-linux.c')
+    main_fn_source = files('osdep/main-fn-unix.c')
+    sources += files('input/ipc-dummy.c',
+                     'osdep/language-posix.c',
+                     'osdep/subprocess-dummy.c',
+                     'osdep/terminal-dummy.c')
 endif
 
 if posix
