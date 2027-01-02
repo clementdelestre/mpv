@@ -1,0 +1,172 @@
+diff --git a/libavformat/tls_libnx.c b/libavformat/tls_libnx.c
+index e09b8ed..880c98c 100644
+--- a/libavformat/tls_libnx.c
++++ b/libavformat/tls_libnx.c
+@@ -23,11 +23,14 @@
+ 
+ #include "avformat.h"
+ #include "internal.h"
++#include "network.h"
+ #include "url.h"
+ #include "tls.h"
+ #include "libavutil/parseutils.h"
+ #include "libavutil/time.h"
+ 
++#define WOULD_BLOCK MAKERESULT(123, 204) // PR_WOULD_BLOCK_ERROR
++
+ typedef struct TLSContext {
+     const AVClass *class;
+     TLSShared tls_shared;
+@@ -46,11 +49,22 @@ static int tls_close(URLContext *h)
+     return 0;
+ }
+ 
++// tcp_read's wait: ends on data, on the interrupt callback or on the socket's timeout.
++static int tls_wait(URLContext *h, int write)
++{
++    TLSContext *tls_ctx = h->priv_data;
++    URLContext *tcp = tls_ctx->tls_shared.tcp;
++
++    return ff_network_wait_fd_timeout(ffurl_get_file_handle(tcp), write,
++                                      tcp->rw_timeout, &h->interrupt_callback);
++}
++
+ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+ {
+     TLSContext *tls_ctx = h->priv_data;
+     TLSShared *shr = &tls_ctx->tls_shared;
+     int ret;
++    int64_t start;
+     Result rc;
+ 
+     if (shr->listen) {
+@@ -86,36 +100,46 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+         rc = sslConnectionSetHostName(&tls_ctx->conn, shr->host, strlen(shr->host));
+     }
+ 
+-    /* This will fail on system-versions where this option isn't available,
+-     * so ignore errors from this. */
+-    if (R_SUCCEEDED(rc)) {
+-        sslConnectionSetOption(&tls_ctx->conn, SslOptionType_SkipDefaultVerify, true);
+-    }
+-
+     if (R_SUCCEEDED(rc)) {
+         u32 verifyopt = SslVerifyOption_DateCheck;
+-        if (shr->verify) verifyopt |= SslVerifyOption_PeerCa;
+-        rc = sslConnectionSetVerifyOption(&tls_ctx->conn, verifyopt);
++        // The system keeps PeerCa | HostName mandatory unless the default check is skipped.
++        if (shr->verify)
++            verifyopt |= SslVerifyOption_PeerCa | SslVerifyOption_HostName;
++        else
++            rc = sslConnectionSetOption(&tls_ctx->conn, SslOptionType_SkipDefaultVerify, true);
++        if (R_SUCCEEDED(rc))
++            rc = sslConnectionSetVerifyOption(&tls_ctx->conn, verifyopt);
+     }
+ 
+-    if (R_SUCCEEDED(rc)) {
+-        SslIoMode iomode = SslIoMode_Blocking;
+-        if (h->flags & AVIO_FLAG_NONBLOCK) iomode = SslIoMode_NonBlocking;
+-        rc = sslConnectionSetIoMode(&tls_ctx->conn, iomode);
++    // Always non-blocking: a blocking call waits up to 5 minutes and ignores an abort.
++    if (R_SUCCEEDED(rc))
++        rc = sslConnectionSetIoMode(&tls_ctx->conn, SslIoMode_NonBlocking);
++
++    if (R_FAILED(rc)) {
++        av_log(h, AV_LOG_ERROR, "TLS setup failed: 0x%X\n", R_VALUE(rc));
++        ret = AVERROR(EIO);
++        goto fail;
+     }
+ 
+-    while (rc = sslConnectionDoHandshake(&tls_ctx->conn, NULL, NULL, NULL, 0)) {
+-        if (R_VALUE(rc) == MAKERESULT(123, 204)) { // PR_WOULD_BLOCK_ERROR
+-            av_usleep(10000);
+-            continue;
++    start = av_gettime_relative();
++    while (R_FAILED(rc = sslConnectionDoHandshake(&tls_ctx->conn, NULL, NULL, NULL, 0))) {
++        if (R_VALUE(rc) != WOULD_BLOCK) {
++            if (R_VALUE(rc) == MAKERESULT(123, 207))
++                av_log(h, AV_LOG_ERROR, "The certificate is not correctly signed by the trusted CA.\n");
++            else
++                av_log(h, AV_LOG_ERROR, "sslConnectionDoHandshake returned: 0x%X\n", R_VALUE(rc));
++            ret = AVERROR(EIO);
++            goto fail;
+         }
+-        if (R_VALUE(rc) == MAKERESULT(123, 207)) {
+-            av_log(h, AV_LOG_ERROR, "The certificate is not correctly signed by the trusted CA.\n");
+-        } else {
+-            av_log(h, AV_LOG_ERROR, "sslConnectionDoHandshake returned: 0x%X\n", R_VALUE(rc));
++        if (ff_check_interrupt(&h->interrupt_callback)) {
++            ret = AVERROR_EXIT;
++            goto fail;
+         }
+-        ret = AVERROR(EIO);
+-        goto fail;
++        if (shr->tcp->rw_timeout && av_gettime_relative() - start > shr->tcp->rw_timeout) {
++            ret = AVERROR(ETIMEDOUT);
++            goto fail;
++        }
++        av_usleep(10000);
+     }
+     return 0;
+ 
+@@ -127,33 +151,42 @@ fail:
+ static int tls_read(URLContext *h, uint8_t *buf, int size)
+ {
+     TLSContext *tls_ctx = h->priv_data;
+-    Result rc = 0;
++    Result rc;
+     u32 out_size = 0;
+-    rc = sslConnectionRead(&tls_ctx->conn, buf, size, &out_size);
+-    if (R_SUCCEEDED(rc)) {
+-        return out_size; // return read length
+-    }
+-    if (R_VALUE(rc) == MAKERESULT(123, 204)) { // PR_WOULD_BLOCK_ERROR
+-        return AVERROR(EAGAIN);
++    int ret;
++
++    while (R_FAILED(rc = sslConnectionRead(&tls_ctx->conn, buf, size, &out_size))) {
++        if (R_VALUE(rc) != WOULD_BLOCK) {
++            av_log(h, AV_LOG_WARNING, "sslConnectionRead returned 0x%X\n", R_VALUE(rc));
++            return AVERROR(EIO);
++        }
++        if (h->flags & AVIO_FLAG_NONBLOCK)
++            return AVERROR(EAGAIN);
++        if ((ret = tls_wait(h, 0)))
++            return ret;
+     }
+-    av_log(h, AV_LOG_WARNING, "sslConnectionRead returned 0x%X\n", R_VALUE(rc));
+-    return AVERROR(EIO);
++    // The generic layer would call again forever on 0.
++    return out_size ? out_size : AVERROR_EOF;
+ }
+ 
+ static int tls_write(URLContext *h, const uint8_t *buf, int size)
+ {
+     TLSContext *tls_ctx = h->priv_data;
+-    Result rc = 0;
++    Result rc;
+     u32 out_size = 0;
+-    rc = sslConnectionWrite(&tls_ctx->conn, buf, size, &out_size);
+-    if (R_SUCCEEDED(rc)) {
+-        return out_size; // return written length
+-    }
+-    if (R_VALUE(rc) == MAKERESULT(123, 204)) { // PR_WOULD_BLOCK_ERROR 
+-        return AVERROR(EAGAIN);
++    int ret;
++
++    while (R_FAILED(rc = sslConnectionWrite(&tls_ctx->conn, buf, size, &out_size))) {
++        if (R_VALUE(rc) != WOULD_BLOCK) {
++            av_log(h, AV_LOG_WARNING, "sslConnectionWrite returned 0x%X\n", R_VALUE(rc));
++            return AVERROR(EIO);
++        }
++        if (h->flags & AVIO_FLAG_NONBLOCK)
++            return AVERROR(EAGAIN);
++        if ((ret = tls_wait(h, 1)))
++            return ret;
+     }
+-    av_log(h, AV_LOG_WARNING, "sslConnectionWrite returned 0x%X\n", R_VALUE(rc));
+-    return AVERROR(EIO);
++    return out_size;
+ }
+ 
+ static int tls_get_file_handle(URLContext *h)
