@@ -183,7 +183,12 @@ static bool mp_image_alloc_planes(struct mp_image *mpi)
         return false;
 
     // Note: mp_image_pool assumes this creates only 1 AVBufferRef.
+#ifdef __SWITCH__
+    // Plane offsets must stay aligned for the VIC; from devkitPro's FFmpeg.
+    mpi->bufs[0] = av_buffer_aligned_alloc(size + align, MP_IMAGE_BYTE_ALIGN);
+#else
     mpi->bufs[0] = av_buffer_alloc(size + align);
+#endif
     if (!mpi->bufs[0])
         return false;
 
