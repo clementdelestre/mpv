@@ -298,6 +298,16 @@ Available audio output drivers are:
         ``no-waveheader`` option - with ``waveheader`` it's broken, because
         it will write a WAVE header every time the file is opened.
 
+``hos``
+    Audio output for Horizon OS (Nintendo Switch), using audren. Only 16 bit
+    output, up to 5.1.
+
+    ``--ao-hos-num-buffers=<2-16>``
+        Number of audio buffers (default: 4).
+
+    ``--ao-hos-num-samples=<256-32768>``
+        Samples per buffer (default: 8192).
+
 ``sndio``
     Audio output to the OpenBSD sndio sound system
 

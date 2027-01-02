@@ -969,6 +969,14 @@ if features['sdl2-audio']
     dependencies += sdl2
 endif
 
+hos_audio = get_option('hos-audio').require(hos)
+libnx = cc.find_library('nx', required: hos_audio)
+features += {'hos-audio': libnx.found()}
+if features['hos-audio']
+    sources += files('audio/out/ao_hos.c')
+    dependencies += libnx
+endif
+
 sndio = dependency('sndio', required: get_option('sndio'))
 features += {'sndio': sndio.found()}
 features += {'sndio-1-9': sndio.version().version_compare('>= 1.9.0')}
