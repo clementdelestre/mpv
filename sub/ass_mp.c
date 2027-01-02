@@ -24,6 +24,10 @@
 #include <assert.h>
 #include <math.h>
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 #include <ass/ass.h>
 #include <ass/ass_types.h>
 
@@ -137,6 +141,18 @@ ASS_Library *mp_ass_init(struct mpv_global *global,
     if (path)
         ass_set_fonts_dir(priv, path);
     talloc_free(path);
+#ifdef __SWITCH__
+    // There is no system font provider: add the console's shared font.
+    if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+        PlFontData font;
+        Result rc = plGetSharedFontByType(&font, PlSharedFontType_Standard);
+        if (R_SUCCEEDED(rc))
+            ass_add_font(priv, MP_DEFAULT_FONT, font.address, font.size);
+        else
+            mp_err(log, "Failed to add font from pl: %#x\n", rc);
+        plExit();
+    }
+#endif
     return priv;
 }
 
