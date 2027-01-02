@@ -122,8 +122,23 @@ bstr mp_get_ext(bstr path)
     return split_ext(path, NULL);
 }
 
+#ifdef __SWITCH__
+// newlib device paths, e.g. "sdmc:/x" or "romfs:/x".
+static bool is_device_path(bstr path)
+{
+    int colon = bstrchr(path, ':');
+    int slash = bstrchr(path, '/');
+    return colon > 0 && slash == colon + 1;
+}
+#endif
+
 bool mp_path_is_absolute(struct bstr path)
 {
+#ifdef __SWITCH__
+    if (is_device_path(path))
+        return true;
+#endif
+
     if (path.len && strchr(mp_path_separators, path.start[0]))
         return true;
 
@@ -220,6 +235,14 @@ char *mp_normalize_path(void *talloc_ctx, const char *path)
         }
         path = mp_path_join(tmp, cwd, path);
     }
+
+#ifdef __SWITCH__
+    // Splitting on "/" below would turn "sdmc:/x" into "/sdmc:/x".
+    if (is_device_path(bstr0(path))) {
+        result = talloc_strdup(talloc_ctx, path);
+        goto exit;
+    }
+#endif
 
     result = talloc_strdup(tmp, "");
     const char *next;
